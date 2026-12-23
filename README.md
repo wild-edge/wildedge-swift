@@ -402,6 +402,79 @@ _ = handle.trackInference(
 )
 ```
 
+## SDK Configs
+
+Bundle the JSON Schema from the WildEdge dashboard with your app. Register it once on
+`WildEdge.shared.config` or on an individual client's `config`. Defaults are available
+immediately, even on first launch without a DSN or an internet connection.
+
+```swift
+import WildEdge
+
+func registerSettings() throws {
+    try WildEdge.shared.config.setSchema("""
+    {
+      "type": "object",
+      "properties": {
+        "inference_count": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 }
+      },
+      "required": ["inference_count"]
+    }
+    """)
+}
+```
+
+`setSchema` accepts JSON as `Data`, a string, or a dictionary. Invalid schemas or
+defaults throw `SDKConfigError.invalidSchema` and leave the previous settings intact.
+The initial schema `{}` accepts any config object and has empty defaults.
+
+After registration, use **one** getter per refresh. For settings alone, call
+
+```swift
+let config = await WildEdge.getConfig()
+```
+
+If your app also needs to know whether the remote config passed validation, call
+
+```swift
+let (config, isRemoteConfigValid) = await WildEdge.getConfigWithStatus()
+```
+
+Both methods are nonthrowing and also work on individual clients. The Boolean
+describes the response from that call. It is true even when the validated values
+match the defaults. If the fetch or validation fails, the method returns the
+bundled defaults and false.
+
+Read `WildEdge.shared.config.current.values` for the latest settings without a
+request, or `WildEdge.shared.config.defaults` for the bundled defaults.
+
+Each refresh requests `GET /api/sdk-configs/<project-uuid>` on the HTTP(S) DSN host
+with a five-second timeout. The request omits the ingestion secret. **Published
+settings are public.** Keep secrets and personal data out of them.
+
+The SDK fills missing object keys recursively from bundled defaults. Explicit
+values, including empty arrays, take precedence. A changed `updated_at` is fine
+if the merged values pass the app's schema. A network error, HTTP failure,
+malformed response, or incompatible field restores **all** bundled defaults,
+even after a previous success. Inspect `WildEdge.shared.config.current.error` for the latest failure, such as
+`.network(.notConnectedToInternet)` or `.validation` with the failing field path.
+The next refresh retries. Remote values stay in memory only.
+
+The SDK stops downloads larger than 1 MiB and rejects JSON
+with more than 64 nested objects or arrays before decoding. Both cases return
+defaults with `.responseTooLarge` or `.responseTooDeep`. With `builder.debug = true`,
+the SDK logs a warning on failure without including the DSN, response body, or
+server-supplied field names.
+
+The dashboard's JSON Schema subset supports a root object, one type per field,
+and up to 16 levels. Put `default` on top-level properties, including the complete
+default object for each group. Supported constraints include `properties`,
+`required`, boolean `additionalProperties`, array `items`, string `enum`,
+`minLength`, `maxLength`, and numeric `minimum` and `maximum`.
+
+See the [iOS sample](Examples/iOSAppSample/Sources/DemoViewModel.swift) for a
+refresh before each inference batch.
+
 ## Configuration
 
 | Parameter | Default | Description |

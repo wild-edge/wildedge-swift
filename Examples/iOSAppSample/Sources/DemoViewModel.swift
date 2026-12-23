@@ -11,6 +11,15 @@ final class DemoViewModel: ObservableObject {
     private var initialized = false
 
     private let modelId = "mobilenet-v1"
+    private static let configSchema = """
+    {
+      "type": "object",
+      "properties": {
+        "inference_count": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 }
+      },
+      "required": ["inference_count"]
+    }
+    """
     private let modelURL = URL(string: "https://drive.usercontent.google.com/download?id=1xUQklFyuYFV_ZsuO8Rskc52xsuSPZCip&export=download&authuser=0")!
 
     func initializeIfNeeded() {
@@ -18,13 +27,20 @@ final class DemoViewModel: ObservableObject {
         initialized = true
 
         let dsn = (Bundle.main.object(forInfoDictionaryKey: "WILDEDGE_DSN") as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        wildEdge = WildEdge.initialize { builder in
+        let client = WildEdge.initialize { builder in
             builder.dsn = dsn
             builder.debug = true
         }
+        do {
+            try client.config.setSchema(Self.configSchema)
+            wildEdge = client
+        } catch {
+            statusText = error.localizedDescription
+            return
+        }
 
         if dsn.isEmpty {
-            statusText = "noop mode -- set WILDEDGE_DSN in Build Settings to enable reporting"
+            statusText = "Using defaults. Set WILDEDGE_DSN in Info.plist to enable remote settings and reporting."
         } else {
             statusText = "reporting enabled"
         }
@@ -41,6 +57,10 @@ final class DemoViewModel: ObservableObject {
         isRunning = true
         Task {
             defer { isRunning = false }
+
+            let (config, isRemoteConfigValid) = await wildEdge.getConfigWithStatus()
+            appendLog(isRemoteConfigValid ? "Using published settings." : "Using bundled defaults.")
+            guard let count = config["inference_count"] as? Int else { return }
 
             let handle = wildEdge.registerModel(
                 modelId: modelId,
@@ -68,10 +88,10 @@ final class DemoViewModel: ObservableObject {
                 }
 
                 appendLog("Download complete.")
-                appendLog("Running 10 synthetic inferences...")
+                appendLog("Running \(count) synthetic inferences...")
 
                 let lines: [String] = wildEdge.trace("demo-batch") { trace in
-                    (1...10).map { runIndex in
+                    (1...count).map { runIndex in
                         trace.span("inference-\(runIndex)") { _ in
                             let started = Date()
 

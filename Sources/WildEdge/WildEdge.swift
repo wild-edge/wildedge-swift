@@ -4,6 +4,7 @@ import Foundation
 private func wildedge_loader_force_link()
 
 public protocol WildEdgeClient: AnyObject {
+    var config: SDKConfig { get }
     func registerModel(modelId: String, info: ModelInfo) -> ModelHandle
     func trackMemoryWarning(
         level: MemoryWarningLevel,
@@ -108,6 +109,7 @@ public extension WildEdgeClient {
 }
 
 public final class WildEdge: WildEdgeClient, SpanOwner {
+    public let config: SDKConfig
     private let queue: EventQueue
     private let registry: ModelRegistry
     private let consumer: Consumer?
@@ -139,8 +141,10 @@ public final class WildEdge: WildEdgeClient, SpanOwner {
         attachmentConsumer: AttachmentConsumer?,
         attachmentConfig: AttachmentConfig,
         debug: Bool,
-        enabledInterceptors: Interceptors = .all
+        enabledInterceptors: Interceptors = .all,
+        config: SDKConfig = SDKConfig()
     ) {
+        self.config = config
         self.queue = queue
         self.registry = registry
         self.consumer = consumer
@@ -392,6 +396,7 @@ public final class WildEdge: WildEdgeClient, SpanOwner {
         lock.unlock()
         guard !alreadyClosed else { return }
 
+        config.close()
         hardwareSampler.stop()
         attachmentConsumer?.stop()
         consumer?.close(timeoutMs: timeoutMs)
@@ -644,7 +649,8 @@ public final class WildEdge: WildEdgeClient, SpanOwner {
                     attachmentConsumer: attachmentConsumer,
                     attachmentConfig: attachmentConfig,
                     debug: debug,
-                    enabledInterceptors: enabledInterceptors
+                    enabledInterceptors: enabledInterceptors,
+                    config: SDKConfig(endpoint: parsed.configURL, logger: logger)
                 )
             } catch {
                 if debug {
@@ -654,7 +660,7 @@ public final class WildEdge: WildEdgeClient, SpanOwner {
             }
         }
 
-        internal static func parseDsn(_ dsn: String) throws -> (secret: String, host: String) {
+        internal static func parseDsn(_ dsn: String) throws -> (secret: String, host: String, configURL: URL?) {
             guard let components = URLComponents(string: dsn), let scheme = components.scheme, let host = components.host else {
                 throw ParseError.invalidDsn
             }
@@ -667,7 +673,19 @@ public final class WildEdge: WildEdgeClient, SpanOwner {
                 normalizedHost += ":\(port)"
             }
 
-            return (secret, normalizedHost)
+            // Legacy project keys remain usable for ingestion. Configs need a public UUID.
+            var configURL: URL?
+            if ["http", "https"].contains(scheme.lowercased()),
+               let key = components.path.split(separator: "/").first,
+               let uuid = UUID(uuidString: String(key)) {
+                var endpoint = URLComponents()
+                endpoint.scheme = scheme
+                endpoint.host = host
+                endpoint.port = components.port
+                endpoint.path = "/api/sdk-configs/\(uuid.uuidString.lowercased())"
+                configURL = endpoint.url
+            }
+            return (secret, normalizedHost, configURL)
         }
 
         internal static func eventQueueFileURL() -> URL {
