@@ -58,15 +58,9 @@ final class DemoViewModel: ObservableObject {
         Task {
             defer { isRunning = false }
 
-            let config = await wildEdge.config.refresh()
-            if config.fetchedConfigValid {
-                appendLog("Using published settings.")
-            } else if case .validation = config.error {
-                appendLog("Published settings are incompatible. Using bundled defaults.")
-            } else if let error = config.error {
-                appendLog("Using bundled defaults. \(error.localizedDescription)")
-            }
-            guard let count = config.values["inference_count"] as? Int else { return }
+            let (config, isRemoteConfigValid) = await wildEdge.getConfigWithStatus()
+            appendLog(isRemoteConfigValid ? "Using published settings." : "Using bundled defaults.")
+            guard let count = config["inference_count"] as? Int else { return }
 
             let handle = wildEdge.registerModel(
                 modelId: modelId,

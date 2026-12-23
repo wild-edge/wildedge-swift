@@ -37,6 +37,15 @@ final class SDKConfigTests: XCTestCase {
         return store
     }
 
+    private func configuredClient() throws -> WildEdgeClient {
+        WildEdge(
+            queue: EventQueue(maxSize: 1), registry: ModelRegistry(), consumer: nil,
+            attachmentQueue: nil, attachmentConsumer: nil,
+            attachmentConfig: .init(enabled: false, maxPerInference: 0, maxSizeBytes: 0, storageStrategy: .file, filter: nil),
+            debug: false, enabledInterceptors: [], config: try configuredStore()
+        )
+    }
+
     override func tearDown() {
         ConfigProtocol.handler = nil
         ConfigProtocol.headers = nil
@@ -45,7 +54,6 @@ final class SDKConfigTests: XCTestCase {
 
     func testReadDefaultsAndRefreshWithoutCredentials() async throws {
         let config = try configuredStore()
-        XCTAssertFalse(config.current.fetchedConfigValid)
         XCTAssertNil(config.current.error)
         XCTAssertEqual(config.current.values as NSDictionary, config.defaults as NSDictionary)
 
@@ -63,7 +71,6 @@ final class SDKConfigTests: XCTestCase {
             """)
         }
         let result = await config.refresh()
-        XCTAssertTrue(result.fetchedConfigValid)
         XCTAssertNil(result.error)
         let params = try XCTUnwrap(result.values["params"] as? [String: Any])
         XCTAssertEqual(params["enabled"] as? Bool, false)
@@ -85,7 +92,6 @@ final class SDKConfigTests: XCTestCase {
 
         ConfigProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
         let offline = await config.refresh()
-        XCTAssertFalse(offline.fetchedConfigValid)
         XCTAssertEqual(offline.error, .network(.notConnectedToInternet))
         XCTAssertEqual(offline.values as NSDictionary, expected)
         XCTAssertEqual(config.current.values as NSDictionary, expected)
@@ -94,7 +100,7 @@ final class SDKConfigTests: XCTestCase {
 
         ConfigProtocol.handler = { _ in (200, #"{"config":{"params":{"delay":7}}}"#) }
         let online = await config.refresh()
-        XCTAssertTrue(online.fetchedConfigValid)
+        XCTAssertNil(online.error)
         XCTAssertNil(config.current.error)
         XCTAssertEqual((config.current.values["params"] as? [String: Any])?["delay"] as? Int, 7)
         XCTAssertEqual(config.defaults as NSDictionary, expected)
@@ -113,48 +119,87 @@ final class SDKConfigTests: XCTestCase {
         for (body, expectedError) in invalidResponses {
             ConfigProtocol.handler = { _ in (200, #"{"config":{"params":{"delay":9}}}"#) }
             let valid = await config.refresh()
-            XCTAssertTrue(valid.fetchedConfigValid)
+            XCTAssertNil(valid.error)
             XCTAssertNil(config.current.error)
             XCTAssertEqual((config.current.values["params"] as? [String: Any])?["delay"] as? Int, 9)
 
             ConfigProtocol.handler = { _ in (200, body) }
             let rejected = await config.refresh()
-            XCTAssertFalse(rejected.fetchedConfigValid, body)
             XCTAssertEqual(rejected.error, expectedError, body)
             XCTAssertEqual(rejected.values as NSDictionary, defaults, body)
-            XCTAssertFalse(config.current.fetchedConfigValid, body)
             XCTAssertEqual(config.current.error, expectedError, body)
             XCTAssertEqual(config.current.values as NSDictionary, defaults, body)
         }
     }
 
-    func testFailureDiscardsAllOverridesAndNextCallRetries() async throws {
-        let config = try configuredStore()
-        let success: ConfigProtocol.Handler = { _ in (200, #"{"config":{"params":{"enabled":false}}}"#) }
-        ConfigProtocol.handler = success
-        let first = await config.refresh()
-        XCTAssertTrue(first.fetchedConfigValid)
-
-        ConfigProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
-        let offline = await config.refresh()
-        XCTAssertEqual(offline.error, .network(.notConnectedToInternet))
-        XCTAssertFalse(offline.fetchedConfigValid)
-        XCTAssertEqual(config.current.values as NSDictionary, config.defaults as NSDictionary)
-        XCTAssertEqual(offline.values as NSDictionary, config.defaults as NSDictionary)
+    func testGetConfigReturnsValuesOnlyAndFetchesOncePerCall() async throws {
+        let client = try configuredClient()
+        var requests = 0
+        ConfigProtocol.handler = { _ in
+            requests += 1
+            return (200, #"{"config":{"params":{"delay":5}}}"#)
+        }
+        let settings = await client.getConfig()
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual((settings["params"] as? [String: Any])?["delay"] as? Int, 5)
+        XCTAssertEqual(client.config.current.values as NSDictionary, settings as NSDictionary)
 
         ConfigProtocol.handler = { _ in
-            (200, #"{"config":{"params":{"enabled":false,"delay":"incompatible"}}}"#)
+            requests += 1
+            return (200, #"{"config":{"params":{"delay":"incompatible"}}}"#)
         }
-        let invalid = await config.refresh()
-        XCTAssertEqual(invalid.error, .validation("$.params.delay: expected integer"))
-        XCTAssertFalse(invalid.fetchedConfigValid)
-        XCTAssertEqual(invalid.values as NSDictionary, config.defaults as NSDictionary)
-        XCTAssertEqual(config.current.error, invalid.error)
+        let fallback = await client.getConfig()
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(fallback as NSDictionary, client.config.defaults as NSDictionary)
+        XCTAssertEqual(client.config.current.error, .validation("$.params.delay: expected integer"))
+    }
 
-        ConfigProtocol.handler = success
-        let recovered = await config.refresh()
-        XCTAssertTrue(recovered.fetchedConfigValid)
-        XCTAssertEqual(recovered.values as NSDictionary, first.values as NSDictionary)
+    func testGetConfigWithStatusPairsEachResultWithItsOwnValidationStatus() async throws {
+        let client = try configuredClient()
+        let defaults = client.config.defaults as NSDictionary
+        var requests = 0
+        ConfigProtocol.handler = { _ in
+            requests += 1
+            switch requests {
+            case 1: return (200, #"{"config":{"params":{"enabled":false}}}"#)
+            case 2: throw URLError(.notConnectedToInternet)
+            case 3: return (200, #"{"config":{"params":{"enabled":false,"delay":"incompatible"}}}"#)
+            default: return (200, #"{"config":{}}"#)
+            }
+        }
+
+        let (first, valid) = await client.getConfigWithStatus()
+        XCTAssertTrue(valid)
+        XCTAssertEqual((first["params"] as? [String: Any])?["enabled"] as? Bool, false)
+
+        let (offline, offlineValid) = await client.getConfigWithStatus()
+        XCTAssertFalse(offlineValid)
+        XCTAssertEqual(offline as NSDictionary, defaults)
+        XCTAssertEqual(client.config.current.error, .network(.notConnectedToInternet))
+
+        let (invalid, accepted) = await client.getConfigWithStatus()
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(invalid as NSDictionary, defaults)
+        XCTAssertEqual(client.config.current.error, .validation("$.params.delay: expected integer"))
+
+        // Valid remote settings can equal the defaults.
+        let (recovered, recoveredValid) = await client.getConfigWithStatus()
+        XCTAssertTrue(recoveredValid)
+        XCTAssertEqual(recovered as NSDictionary, defaults)
+        XCTAssertNil(client.config.current.error)
+        XCTAssertEqual(requests, 4)
+    }
+
+    func testSharedGettersUseRegisteredDefaultsWithoutDSN() async throws {
+        let client = WildEdge.initialize { $0.dsn = nil }
+        defer { WildEdge.autoInit() }
+        try client.config.setSchema(schema)
+        let settings = await WildEdge.getConfig()
+        let (withStatus, valid) = await WildEdge.getConfigWithStatus()
+        XCTAssertFalse(valid)
+        XCTAssertEqual(settings as NSDictionary, client.config.defaults as NSDictionary)
+        XCTAssertEqual(withStatus as NSDictionary, settings as NSDictionary)
+        XCTAssertEqual(client.config.current.error, .unavailable)
     }
 
     func testHTTPAndMalformedResponses() async throws {
@@ -173,7 +218,7 @@ final class SDKConfigTests: XCTestCase {
         }
         ConfigProtocol.handler = { _ in (200, #"{"config":{"x":[null, false, 1]}}"#) }
         let result = await config.refresh()
-        XCTAssertTrue(result.fetchedConfigValid)
+        XCTAssertNil(result.error)
     }
 
     func testOversizedResponseWithAndWithoutContentLengthRestoresDefaults() async throws {
@@ -182,7 +227,6 @@ final class SDKConfigTests: XCTestCase {
         ConfigProtocol.handler = { _ in (200, #"{"config":{}}"#) }
         let declared = await config.refresh()
         XCTAssertEqual(declared.error, .responseTooLarge)
-        XCTAssertFalse(declared.fetchedConfigValid)
         XCTAssertEqual(declared.values as NSDictionary, config.defaults as NSDictionary)
 
         ConfigProtocol.headers = nil
@@ -193,7 +237,7 @@ final class SDKConfigTests: XCTestCase {
 
         ConfigProtocol.handler = { _ in (200, #"{"config":{"params":{"delay":9}}}"#) }
         let recovered = await config.refresh()
-        XCTAssertTrue(recovered.fetchedConfigValid)
+        XCTAssertNil(recovered.error)
         XCTAssertEqual((recovered.values["params"] as? [String: Any])?["delay"] as? Int, 9)
     }
 
@@ -203,12 +247,10 @@ final class SDKConfigTests: XCTestCase {
         ConfigProtocol.handler = { _ in (200, "{\"config\":{},\"metadata\":\(nested)}") }
         let failure = await config.refresh()
         XCTAssertEqual(failure.error, .responseTooDeep)
-        XCTAssertFalse(failure.fetchedConfigValid)
         XCTAssertEqual(failure.values as NSDictionary, config.defaults as NSDictionary)
 
         ConfigProtocol.handler = { _ in (200, #"{"config":{},"metadata":"\"\#(nested)\\"}"#) }
         let success = await config.refresh()
-        XCTAssertTrue(success.fetchedConfigValid)
         XCTAssertNil(success.error)
     }
 
@@ -255,7 +297,7 @@ final class SDKConfigTests: XCTestCase {
         let newResult = await newer.refresh()
         XCTAssertEqual(oldResult.error, .validation("$.params.delay: expected integer"))
         XCTAssertEqual(oldResult.values as NSDictionary, older.defaults as NSDictionary)
-        XCTAssertTrue(newResult.fetchedConfigValid)
+        XCTAssertNil(newResult.error)
         XCTAssertEqual(newResult.values["params"] as? [String: String], ["delay": "long"])
     }
 
@@ -269,7 +311,7 @@ final class SDKConfigTests: XCTestCase {
         XCTAssertTrue((params["model"] as? [String: Any])?["size"] is NSNull)
         ConfigProtocol.handler = { _ in (200, #"{"config":{}}"#) }
         let empty = await config.refresh()
-        XCTAssertTrue(empty.fetchedConfigValid)
+        XCTAssertNil(empty.error)
         XCTAssertEqual(empty.values as NSDictionary, config.defaults as NSDictionary)
     }
 

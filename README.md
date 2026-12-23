@@ -411,9 +411,8 @@ immediately, even on first launch without a DSN or an internet connection.
 ```swift
 import WildEdge
 
-func loadSettings() async throws {
-    let config = WildEdge.shared.config
-    try config.setSchema("""
+func registerSettings() throws {
+    try WildEdge.shared.config.setSchema("""
     {
       "type": "object",
       "properties": {
@@ -422,16 +421,6 @@ func loadSettings() async throws {
       "required": ["inference_count"]
     }
     """)
-
-    let result = await config.refresh()
-    if case .validation = result.error {
-        print("Published settings are incompatible. Using bundled defaults.")
-    } else if let error = result.error {
-        print("Using bundled defaults. \(error.localizedDescription)")
-    }
-    if let count = result.values["inference_count"] as? Int {
-        print("Inference count \(count)")
-    }
 }
 ```
 
@@ -439,12 +428,25 @@ func loadSettings() async throws {
 defaults throw `SDKConfigError.invalidSchema` and leave the previous settings intact.
 The initial schema `{}` accepts any config object and has empty defaults.
 
-| Call | Behavior |
-|---|---|
-| `config.defaults` | Read the bundled defaults without a request. |
-| `config.current` | Read the latest snapshot synchronously. Before the first refresh, it contains defaults, `fetchedConfigValid == false`, and no error. |
-| `await config.refresh()` | Fetch once and publish a snapshot. `fetchedConfigValid` is true only when the response passes validation. |
-| `result.values` | Read the validated settings or the complete bundled defaults, even when the refresh failed. |
+After registration, use **one** getter per refresh. For settings alone, call
+
+```swift
+let config = await WildEdge.getConfig()
+```
+
+If your app also needs to know whether the remote config passed validation, call
+
+```swift
+let (config, isRemoteConfigValid) = await WildEdge.getConfigWithStatus()
+```
+
+Both methods are nonthrowing and also work on individual clients. The Boolean
+describes the response from that call. It is true even when the validated values
+match the defaults. If the fetch or validation fails, the method returns the
+bundled defaults and false.
+
+Read `WildEdge.shared.config.current.values` for the latest settings without a
+request, or `WildEdge.shared.config.defaults` for the bundled defaults.
 
 Each refresh requests `GET /api/sdk-configs/<project-uuid>` on the HTTP(S) DSN host
 with a five-second timeout. The request omits the ingestion secret. **Published
@@ -454,11 +456,11 @@ The SDK fills missing object keys recursively from bundled defaults. Explicit
 values, including empty arrays, take precedence. A changed `updated_at` is fine
 if the merged values pass the app's schema. A network error, HTTP failure,
 malformed response, or incompatible field restores **all** bundled defaults,
-even after a previous success. Inspect `result.error` for the cause, such as
+even after a previous success. Inspect `WildEdge.shared.config.current.error` for the latest failure, such as
 `.network(.notConnectedToInternet)` or `.validation` with the failing field path.
 The next refresh retries. Remote values stay in memory only.
 
-`refresh()` never throws. It stops downloads larger than 1 MiB and rejects JSON
+The SDK stops downloads larger than 1 MiB and rejects JSON
 with more than 64 nested objects or arrays before decoding. Both cases return
 defaults with `.responseTooLarge` or `.responseTooDeep`. With `builder.debug = true`,
 the SDK logs a warning on failure without including the DSN, response body, or

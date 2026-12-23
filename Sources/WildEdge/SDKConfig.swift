@@ -9,7 +9,45 @@ private enum OfflineConfigs {
     )
 }
 
+public extension WildEdge {
+    /// Fetch settings for the shared client, falling back to bundled defaults.
+    static func getConfig() async -> [String: Any] {
+        await shared.getConfig()
+    }
+
+    /// Return the settings and whether this request received a valid remote config.
+    static func getConfigWithStatus() async -> ([String: Any], Bool) {
+        await shared.getConfigWithStatus()
+    }
+}
+
 public extension WildEdgeClient {
+    // Keep the client on the caller's actor in Swift 6. Only the thread-safe
+    // SDKConfig store needs to cross isolation for the network request.
+    #if compiler(>=6.0)
+    /// Fetch settings once. A failed request returns the complete bundled defaults.
+    func getConfig(isolation: isolated (any Actor)? = #isolation) async -> [String: Any] {
+        await config.refresh().values
+    }
+
+    /// Return values and validity from the same refresh, even if another fetch starts.
+    func getConfigWithStatus(isolation: isolated (any Actor)? = #isolation) async -> ([String: Any], Bool) {
+        let result = await config.refresh()
+        return (result.values, result.error == nil)
+    }
+    #else
+    /// Fetch settings once. A failed request returns the complete bundled defaults.
+    func getConfig() async -> [String: Any] {
+        await config.refresh().values
+    }
+
+    /// Return values and validity from the same refresh, even if another fetch starts.
+    func getConfigWithStatus() async -> ([String: Any], Bool) {
+        let result = await config.refresh()
+        return (result.values, result.error == nil)
+    }
+    #endif
+
     var config: SDKConfig {
         OfflineConfigs.lock.withLock {
             if let existing = OfflineConfigs.stores.object(forKey: self) { return existing }
@@ -60,7 +98,6 @@ public enum SDKConfigError: LocalizedError, Equatable {
 /// Values are immutable JSON trees created by the SDK, including NSNull for explicit nulls.
 public struct SDKConfigSnapshot: @unchecked Sendable {
     public let values: [String: Any]
-    public let fetchedConfigValid: Bool
     public let error: SDKConfigError?
 }
 
@@ -68,7 +105,7 @@ public struct SDKConfigSnapshot: @unchecked Sendable {
 public final class SDKConfig: @unchecked Sendable {
     private let lock = NSLock()
     private var schema = SDKConfigSchema()
-    private var snapshot = SDKConfigSnapshot(values: [:], fetchedConfigValid: false, error: nil)
+    private var snapshot = SDKConfigSnapshot(values: [:], error: nil)
     private var generation = 0
     private var endpoint: URL?
     private let configuration: URLSessionConfiguration
@@ -103,7 +140,7 @@ public final class SDKConfig: @unchecked Sendable {
         lock.withLock {
             generation += 1
             schema = next
-            snapshot = SDKConfigSnapshot(values: next.defaults, fetchedConfigValid: false, error: nil)
+            snapshot = SDKConfigSnapshot(values: next.defaults, error: nil)
         }
     }
 
@@ -123,13 +160,13 @@ public final class SDKConfig: @unchecked Sendable {
         lock.withLock {
             generation += 1
             endpoint = nil
-            snapshot = SDKConfigSnapshot(values: schema.defaults, fetchedConfigValid: false, error: .unavailable)
+            snapshot = SDKConfigSnapshot(values: schema.defaults, error: .unavailable)
         }
     }
 
     /// Fetch once. Any failure replaces all remote values with the bundled defaults.
     @discardableResult
-    public func refresh() async -> SDKConfigSnapshot {
+    internal func refresh() async -> SDKConfigSnapshot {
         let (id, url, rules) = lock.withLock {
             generation += 1
             return (generation, endpoint, schema)
@@ -140,15 +177,15 @@ public final class SDKConfig: @unchecked Sendable {
             guard let url else { throw SDKConfigError.unavailable }
             let data = try await fetch(url)
             let values = try rules.settings(from: data)
-            result = SDKConfigSnapshot(values: values, fetchedConfigValid: true, error: nil)
+            result = SDKConfigSnapshot(values: values, error: nil)
         } catch {
             let failure = error as? SDKConfigError ?? .network((error as? URLError)?.code ?? .unknown)
-            result = SDKConfigSnapshot(values: rules.defaults, fetchedConfigValid: false, error: failure)
+            result = SDKConfigSnapshot(values: rules.defaults, error: failure)
         }
 
         let published = lock.withLock {
             guard generation == id else {
-                return SDKConfigSnapshot(values: schema.defaults, fetchedConfigValid: false, error: .superseded)
+                return SDKConfigSnapshot(values: schema.defaults, error: .superseded)
             }
             snapshot = result
             return result
