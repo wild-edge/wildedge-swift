@@ -74,6 +74,60 @@ final class SDKConfigTests: XCTestCase {
         XCTAssertEqual((config.defaults["params"] as? [String: Any])?["delay"] as? Int, 2)
     }
 
+    func testOfflineFirstLaunchUsesBundledDefaultsUntilConnectionReturns() async throws {
+        var warnings: [String] = []
+        let config = try configuredStore { warnings.append($0) }
+        let expected: NSDictionary = [
+            "params": ["enabled": true, "delay": 2, "steps": ["a"], "model": ["size": "tiny"]]
+        ]
+        XCTAssertEqual(config.current.values as NSDictionary, expected)
+        XCTAssertNil(config.current.error)
+
+        ConfigProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        let offline = await config.refresh()
+        XCTAssertFalse(offline.fetchedConfigValid)
+        XCTAssertEqual(offline.error, .network(.notConnectedToInternet))
+        XCTAssertEqual(offline.values as NSDictionary, expected)
+        XCTAssertEqual(config.current.values as NSDictionary, expected)
+        XCTAssertEqual(config.current.error, offline.error)
+        XCTAssertEqual(warnings.count, 1)
+
+        ConfigProtocol.handler = { _ in (200, #"{"config":{"params":{"delay":7}}}"#) }
+        let online = await config.refresh()
+        XCTAssertTrue(online.fetchedConfigValid)
+        XCTAssertNil(config.current.error)
+        XCTAssertEqual((config.current.values["params"] as? [String: Any])?["delay"] as? Int, 7)
+        XCTAssertEqual(config.defaults as NSDictionary, expected)
+        XCTAssertEqual(warnings.count, 1)
+    }
+
+    func testInvalidOnlineConfigAfterSuccessDiscardsPreviousAndPartialOverrides() async throws {
+        let config = try configuredStore()
+        let defaults = config.defaults as NSDictionary
+        let invalidResponses: [(String, SDKConfigError)] = [
+            (#"{"config":{"params":{"enabled":false,"delay":11}}}"#, .validation("$.params.delay: above maximum")),
+            (#"{"config":{"params":{"enabled":false,"steps":["a","c"]}}}"#, .validation("$.params.steps[1]: value outside enum")),
+            (#"{"config":{"params":{"enabled":false}"#, .invalidResponse)
+        ]
+
+        for (body, expectedError) in invalidResponses {
+            ConfigProtocol.handler = { _ in (200, #"{"config":{"params":{"delay":9}}}"#) }
+            let valid = await config.refresh()
+            XCTAssertTrue(valid.fetchedConfigValid)
+            XCTAssertNil(config.current.error)
+            XCTAssertEqual((config.current.values["params"] as? [String: Any])?["delay"] as? Int, 9)
+
+            ConfigProtocol.handler = { _ in (200, body) }
+            let rejected = await config.refresh()
+            XCTAssertFalse(rejected.fetchedConfigValid, body)
+            XCTAssertEqual(rejected.error, expectedError, body)
+            XCTAssertEqual(rejected.values as NSDictionary, defaults, body)
+            XCTAssertFalse(config.current.fetchedConfigValid, body)
+            XCTAssertEqual(config.current.error, expectedError, body)
+            XCTAssertEqual(config.current.values as NSDictionary, defaults, body)
+        }
+    }
+
     func testFailureDiscardsAllOverridesAndNextCallRetries() async throws {
         let config = try configuredStore()
         let success: ConfigProtocol.Handler = { _ in (200, #"{"config":{"params":{"enabled":false}}}"#) }
