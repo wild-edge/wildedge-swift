@@ -1,7 +1,7 @@
 import Foundation
 
 internal enum Config {
-    static let sdkVersion = "wildedge-swift-1.1.6"
+    static let sdkVersion = "wildedge-swift-1.2.0"
     static let protocolVersion = "1.0"
 
     static let envDsn = "WILDEDGE_DSN"
